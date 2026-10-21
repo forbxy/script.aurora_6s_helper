@@ -6,6 +6,7 @@
 
 | 组件 | 许可证与来源 |
 | --- | --- |
+| `resources/bluetooth/native/full-manifest` | 基于 e2fsprogs 1.47.4 的只读 libext2fs 文件系统索引工具。工具 C 源码、上游完整源码归档、原始许可声明和重建脚本随包放在 `resources/bluetooth/native/source`；版本、上游地址与 SHA256 见 `resources/bluetooth/native/provenance.json`。e2fsprogs、libext2fs、libuuid 和 libcom_err 按各自原始 GPL/LGPL/BSD/MIT 声明授权，见随附 `E2FSPROGS-NOTICE` 及源码归档内的各组件声明。 |
 | ampart 可执行文件、源码和构建文件 | 版权所有 7Ji，采用上游 GPLv3 授权。完整许可与原始声明保留在 [vendor/ampart](resources/emmc/vendor/ampart/README.md) 和 [LICENSE](resources/emmc/vendor/ampart/LICENSE)，另有 [许可副本](resources/emmc/LICENSE.ampart)。使用 v1.4.1 aarch64 静态发行文件，源码提交 `1539ff2f6fa73ef78dfde3ac585fb9c93244e85e`；下载地址、哈希见 [来源记录](resources/emmc/provenance.json)。 |
 | `8852be.ko`、`rtkm.ko` | 来自 [CoreELEC/RTL8852BE-aml](https://github.com/CoreELEC/RTL8852BE-aml/tree/5da5adca92ac38a6c3a782147d45e48da577dce3)。Realtek 驱动源码声明 GPLv2，二进制模块标记 `GPL`；具体文件保留上游的版权与许可。插件的 “or later” 授权不扩展到这些第三方模块。 |
 | `leds-tca6507.ko` | [CoreELEC/linux-amlogic](https://github.com/CoreELEC/linux-amlogic/blob/50c8e8154c5aba3c7cd8438d04dd5fdd51733e41/drivers/leds/leds-tca6507.c)，源文件声明 `GPL-2.0-only`，模块标记 `GPL v2`。GPLv2 全文随本插件 [LICENSE](LICENSE) 提供。 |

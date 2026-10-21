@@ -1,0 +1,63 @@
+name: Release
+
+"on":
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Verify tag matches addon.xml
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python .github/scripts/prepare_release.py "$RELEASE_TAG" --check
+
+      - name: Run tests
+        run: python -m unittest discover -s tests
+
+      - name: Build ZIP and checksum
+        id: package
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python .github/scripts/prepare_release.py "$RELEASE_TAG"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_PACKAGE: ${{ steps.package.outputs.package }}
+          RELEASE_CHECKSUM: ${{ steps.package.outputs.checksum }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              "$RELEASE_PACKAGE" "$RELEASE_CHECKSUM" --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              "$RELEASE_PACKAGE" "$RELEASE_CHECKSUM" \
+              --verify-tag --title "$RELEASE_TAG" --generate-notes
+          fi

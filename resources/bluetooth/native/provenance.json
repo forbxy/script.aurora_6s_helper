@@ -1,0 +1,14 @@
+{
+  "tool": "full-manifest",
+  "architecture": "aarch64, statically linked; runs on NG ARM64 kernel with 32-bit Python and NO ARM64",
+  "sha256": "a8c6dc70d7e09f7eb217f44f8f00a330c5852d36b94c952dfa0098840261a5e2",
+  "e2fsprogs_version": "1.47.4",
+  "upstream": "https://www.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/",
+  "archive_sha256": "fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b",
+  "source": "source/full_manifest.c",
+  "archive": "source/e2fsprogs-1.47.4.tar.xz",
+  "notices": "source/E2FSPROGS-NOTICE",
+  "rebuild": "source/build.sh /absolute/empty/work-directory",
+  "original_configure": "--host=aarch64-linux-gnu --enable-libuuid --enable-libblkid --disable-elf-shlibs --disable-nls --disable-fuse2fs --disable-uuidd CFLAGS=-O2 LDFLAGS=-static",
+  "scope": "Read-only ext4 metadata index; no Android TA, factory keys, peer bonds or raw device images are distributed. Factory Keymaster TA is read from the local Android vendor partition at runtime."
+}

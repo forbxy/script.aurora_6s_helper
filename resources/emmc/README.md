@@ -6,6 +6,16 @@ The supported UI prepares a private runtime under `/storage/aurora-emmc-jobs/<id
 
 CoreELEC NO 22.x and experimental NG 21.x, A4111/A4112 determined from original Android properties, known SC2 MPT layout, reviewed stock cfgload text hashes. NG uses its own Generic_cfgload; neither branch uses the other branch’s boot script. The original Android system partitions are retained, but installation/removal reset userdata. This is not encrypted-userdata shrinking.
 
+Version 1.9.10 also accepts the reviewed NO 22.0-Piers_devel_20261014005959
+Generic_cfgload text SHA-256
+`6c7ba555e0e88be73352553c11cd7fbcb1b2d57c45ca3e00b1df0c9858efea87`.
+Its config.ini import follows both default rootopt assignments and precedes
+initargs/bootargs and avb_bootargs construction, so the existing internal paths
+remain effective. The original U-Boot image is retained as a test fixture under
+tests/fixtures/cfgload. Earlier NO/NG hashes and header/data CRC checks remain;
+unreviewed script bodies are still rejected. Staging copies the system script
+unchanged and sets internal paths through config.ini.
+
 ## Install / remove
 
 1. Validate external boot/storage by device number, eMMC CID/capacity, Android identity, both physical DTB copies, complete MPT/kernel geometry, known boot environment and storage headroom.

@@ -27,6 +27,9 @@ ROOTOPT = 'BOOT_IMAGE=kernel.img boot=/dev/ce_system disk=/dev/ce_storage'
 STOCK_CFGLOAD = Path('/usr/share/bootloader/Generic_cfgload')
 REVIEWED_SCRIPT_SHA256 = '48297b1fbd12a37e2882a21a5f15189475937fdb7368883a1252cbe82c434b85'
 REVIEWED_NG_SHA256 = '5bbb58b16e3c41081fb1b3e2abd9ddfdf0d8b0e4116e985e0500013028c39dc8'
+# NO 22.0-Piers_devel_20261014005959: config.ini overrides rootopt before
+# both initargs/bootargs and the AVB storeboot arguments are constructed.
+REVIEWED_NO_AVB_SHA256 = '6c7ba555e0e88be73352553c11cd7fbcb1b2d57c45ca3e00b1df0c9858efea87'
 
 
 def decode_cfgload(raw):
@@ -46,7 +49,7 @@ def decode_cfgload(raw):
 
 def validate_stock_cfgload(raw):
     text = decode_cfgload(raw)
-    if hashlib.sha256(text.encode()).hexdigest() not in (REVIEWED_SCRIPT_SHA256, REVIEWED_NG_SHA256):
+    if hashlib.sha256(text.encode()).hexdigest() not in (REVIEWED_SCRIPT_SHA256, REVIEWED_NG_SHA256, REVIEWED_NO_AVB_SHA256):
         raise ValueError('Unreviewed stock cfgload; review config.ini import ordering first')
     return raw
 

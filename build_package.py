@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
-EXCLUDED_DIRS = {'.git', 'dist', '.idea', '.vscode', '__pycache__',
+EXCLUDED_DIRS = {'.git', '.github', 'dist', 'dev', '.idea', '.vscode', '__pycache__',
                  '.pytest_cache', '.mypy_cache', '.ruff_cache'}
 EXCLUDED_FILES = {'.gitignore', '.DS_Store'}
 
