@@ -12,10 +12,13 @@ BASE = Path('/run/aurora-android-bluetooth')
 def run(args, *, data=None, timeout=30):
     try:
         result = subprocess.run([str(x) for x in args], input=data, capture_output=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
-        raise ValueError('系统操作未完成：' + Path(args[0]).name) from None
+    except (OSError, subprocess.TimeoutExpired) as error:
+        error._bt_command = {'tool': Path(args[0]).name}
+        raise
     if result.returncode:
-        raise ValueError('系统操作失败：' + Path(args[0]).name)
+        error = ValueError('系统操作失败：' + Path(args[0]).name)
+        error._bt_command = {'tool': Path(args[0]).name, 'returncode': result.returncode}
+        raise error
     return result.stdout
 
 

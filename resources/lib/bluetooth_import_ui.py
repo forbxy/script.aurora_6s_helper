@@ -4,20 +4,44 @@ import os
 from pathlib import Path
 import subprocess
 
+import xbmc
 import xbmcgui
 
 WORKER = Path(__file__).resolve().parents[1]/'bluetooth/bt_worker.py'
 TITLE = '导入安卓蓝牙配对'
+LOG_PREFIX = '[Aurora6S][BluetoothImport] '
+
+
+def log_worker(result):
+    found = False
+    for line in result.stderr.splitlines():
+        if not line.startswith(LOG_PREFIX):
+            continue
+        try:
+            entry = json.loads(line[len(LOG_PREFIX):])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        found = True
+        level = xbmc.LOGERROR if entry.get('event') == 'error' else xbmc.LOGINFO
+        xbmc.log(LOG_PREFIX + json.dumps(entry, ensure_ascii=False), level)
+    if result.returncode and not found:
+        xbmc.log(LOG_PREFIX + '工作进程未返回阶段诊断，退出码：%s' % result.returncode, xbmc.LOGERROR)
 
 
 def call(*args):
     result = subprocess.run(['/usr/bin/python3', str(WORKER), *map(str, args)],
-                            capture_output=True, text=True, encoding='utf-8',
-                            env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
+                            capture_output=True, text=True, encoding='utf-8', errors='replace',
+                            env={**os.environ, 'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1'})
+    log_worker(result)
     try:
         value = json.loads(result.stdout)
     except (TypeError, ValueError):
-        raise ValueError('蓝牙配对读取未完成，请检查当前系统与任务状态。') from None
+        xbmc.log(LOG_PREFIX + '工作进程响应格式无效，退出码：%s' % result.returncode, xbmc.LOGERROR)
+        raise ValueError('蓝牙工作进程响应无效（退出码 %s），请查看 Kodi 日志。' % result.returncode) from None
+    if not isinstance(value, dict):
+        raise ValueError('蓝牙工作进程响应格式无效，请查看 Kodi 日志。')
     if result.returncode or value.get('error'):
         raise ValueError(value.get('error', '蓝牙配对导入未完成。'))
     return value

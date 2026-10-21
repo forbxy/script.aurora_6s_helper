@@ -9,6 +9,7 @@ import time
 
 from bt_support import atomic, run
 from bt_tee_restore import restore, alive
+from bt_diagnostics import stage, log, clean
 
 
 NATIVE = Path('/usr/sbin/tee-supplicant')
@@ -21,15 +22,19 @@ NO_LIBRARY = Path('/usr/lib/optee_armtz')
 STOCK_TAS = Path('/usr/lib/ta/S905X4')
 
 
+@stage('tee.configuration', '检查 TEE 启动方式')
 def configuration():
     """Recognize the shipped NG process or NO native/Android loader exactly."""
     pid = int(PIDFILE.read_text())
     executable = os.readlink(PROC/str(pid)/'exe')
     argv = [x.decode() for x in (PROC/str(pid)/'cmdline').read_bytes().split(b'\0') if x]
-    native = executable == str(NATIVE) and argv == [str(NATIVE)]
+    native = executable == str(NATIVE) and argv in ([str(NATIVE)], [NATIVE.name])
     release = dict(line.split('=', 1) for line in RELEASE.read_text().splitlines()
                    if '=' in line and not line.startswith('#'))
     no = release.get('DISTRO_DEVICE', '').strip('"') == 'Amlogic-no'
+    log('observed', 'tee.configuration', branch='no' if no else 'ng', executable=clean(executable),
+        argv0_form='absolute' if argv and argv[0].startswith('/') else 'short', argument_count=len(argv),
+        ta_link_present=(NO_LINK if no else NG_LINK).is_symlink())
     if no:
         android = (len(argv) == 2 and argv[0] in ('/system/bin/bootstrap/linker', '/system/bin/bootstrap/linker64')
                    and argv[1] == '/vendor/bin/tee-supplicant'
@@ -51,6 +56,8 @@ def configuration():
         link, mode = NG_LINK, 'ng'
     environment = dict(item.split(b'=', 1) for item in (PROC/str(pid)/'environ').read_bytes().split(b'\0')
                        if b'=' in item)
+    log('configuration', 'tee.configuration', mode=mode, executable=executable,
+        argv0_form='absolute' if argv[0].startswith('/') else 'short', argument_count=len(argv))
     return {'mode': mode, 'link': link, 'original_pid': pid, 'original_executable': executable,
             'original_argv': argv, 'original_env': {name: environment[name.encode()].decode()
                 for name in ('LD_LIBRARY_PATH', 'LD_PRELOAD') if name.encode() in environment}}
@@ -98,30 +105,32 @@ def factory_keymaster(job):
     try:
         if alias is not None:
             alias.symlink_to(job/'secure-store')
-        os.kill(pid, signal.SIGTERM)
-        for _ in range(40):
-            if not alive(pid, settings['original_executable']):
-                break
-            time.sleep(.1)
-        else:
-            raise ValueError('原生 TEE 进程未退出')
-        temporary = link.with_name(link.name+'.aurora-import')
-        temporary.unlink(missing_ok=True)
-        temporary.symlink_to(tas)
-        temporary.replace(link)
-        argv = [str(private)] + (['-f', str(job/'secure-store')] if settings['mode'] == 'no' else [])
-        environment = dict(os.environ)
-        for name in ('LD_LIBRARY_PATH', 'LD_PRELOAD'):
-            environment.pop(name, None)
-        proc = subprocess.Popen(argv, env=environment, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, start_new_session=True)
-        (job/'private.pid').write_text(str(proc.pid))
-        time.sleep(.3)
-        if proc.poll() is not None:
-            raise ValueError('临时 TEE 读取环境启动失败')
+        with stage('tee.start', '启动临时 TEE 读取环境'):
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(40):
+                if not alive(pid, settings['original_executable']):
+                    break
+                time.sleep(.1)
+            else:
+                raise ValueError('原生 TEE 进程未退出')
+            temporary = link.with_name(link.name+'.aurora-import')
+            temporary.unlink(missing_ok=True)
+            temporary.symlink_to(tas)
+            temporary.replace(link)
+            argv = [str(private)] + (['-f', str(job/'secure-store')] if settings['mode'] == 'no' else [])
+            environment = dict(os.environ)
+            for name in ('LD_LIBRARY_PATH', 'LD_PRELOAD'):
+                environment.pop(name, None)
+            proc = subprocess.Popen(argv, env=environment, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, start_new_session=True)
+            (job/'private.pid').write_text(str(proc.pid))
+            time.sleep(.3)
+            if proc.poll() is not None:
+                raise ValueError('临时 TEE 读取环境启动失败')
         yield
     finally:
-        restore(job)
+        with stage('tee.restore', '恢复原 TEE 进程与目录'):
+            restore(job)
         if proc is not None:
             try:
                 proc.wait(timeout=3)

@@ -1,7 +1,9 @@
 """Common NG/NO, A4111/A4112 read-only Android 11 pairing acquisition.
 
 Original eMMC is opened read-only. All block aliases are bounded/read-only;
-mounts use noload. Factory secure storage is copied into private RAM.
+mounts use noload. Both encrypted and unencrypted firmware use a userspace
+ext4 reader for data, including casefold volumes. Secure storage, when needed,
+is copied into private RAM.
 """
 import contextlib
 import fcntl
@@ -25,6 +27,7 @@ from bt_tee import factory_keymaster
 from bt_unwrap import unwrap_key
 from bt_fscrypt import Filesystem, context
 from bt_pairing import parse_android
+from bt_diagnostics import stage, log
 
 DISK = Path('/dev/mmcblk0')
 NATIVE = Path(__file__).parent/'native/full-manifest'
@@ -50,6 +53,7 @@ def digest(path):
     return h.hexdigest()
 
 
+@stage('android.preflight', '检查系统与安卓分区布局')
 def preflight():
     if os.geteuid() != 0:
         raise ValueError('需要 CoreELEC root 权限')
@@ -57,6 +61,7 @@ def preflight():
                    if '=' in line and not line.startswith('#'))
     release = {key: value.strip('"') for key, value in release.items()}
     variant = branch(release)
+    log('platform', 'android.preflight', branch=variant, version=release.get('VERSION_ID'))
     mounts = [row for row in mountinfo() if '/run' == row['mountpoint'] or
               '/run'.startswith(row['mountpoint'].rstrip('/')+'/')]
     if not mounts or max(mounts, key=lambda row: len(row['mountpoint']))['fs'] != 'tmpfs':
@@ -144,25 +149,41 @@ class Reader:
     def key_copies(self):
         hashes = {}
         for name in ('metadata', 'tee'):
-            with self.region(name) as source:
-                hashes[name] = digest(source)
-                image = self.job/(name+'.img')
-                with source.open('rb', buffering=0) as stream, image.open('xb') as output:
-                    shutil.copyfileobj(stream, output, 1024**2)
-                loop = run(['losetup', '--find', '--show', '--read-only', image]).decode().strip()
-                try:
-                    readonly(loop)
-                    with self.mounted(loop) as mount:
-                        if name == 'metadata':
-                            shutil.copytree(mount/'vold/metadata_encryption/key', self.job/'metadata-key')
-                        else:
-                            shutil.copytree(mount, self.job/'secure-store')
-                finally:
-                    run(['losetup', '-d', loop])
-                    image.unlink()
+            with stage('android.'+name+'.copy', '读取安卓 '+name+' 只读副本'):
+                with self.region(name) as source:
+                    hashes[name] = digest(source)
+                    image = self.job/(name+'.img')
+                    with source.open('rb', buffering=0) as stream, image.open('xb') as output:
+                        shutil.copyfileobj(stream, output, 1024**2)
+                    loop = run(['losetup', '--find', '--show', '--read-only', image]).decode().strip()
+                    try:
+                        readonly(loop)
+                        with stage('android.'+name+'.mount', '挂载安卓 '+name+' 只读副本'), self.mounted(loop) as mount:
+                            if name == 'metadata':
+                                with stage('android.metadata.key', '读取安卓元数据密钥目录'):
+                                    shutil.copytree(mount/'vold/metadata_encryption/key', self.job/'metadata-key')
+                            else:
+                                with stage('android.tee.store', '读取安卓安全存储副本'):
+                                    shutil.copytree(mount, self.job/'secure-store')
+                    finally:
+                        run(['losetup', '-d', loop])
+                        image.unlink()
         return hashes
 
-    def android_files(self):
+    @stage('data.detect', '识别安卓 data 加密格式')
+    def plain_data(self):
+        with self.region('userdata') as raw, raw.open('rb', buffering=0) as stream:
+            header = stream.read(4096)
+        if len(header) != 4096:
+            raise ValueError('安卓 data 文件系统头读取不完整')
+        plain = header[1080:1082] == b'\x53\xef'
+        log('format', 'data.detect', raw_ext4=plain,
+            read_mode='plain-ext4' if plain else 'metadata-encrypted',
+            label='识别到明文 ext4，使用用户态解析读取' if plain else '未发现明文 ext4，按加密固件流程读取')
+        return plain
+
+    @stage('android.properties', '读取安卓系统属性与所需组件')
+    def android_files(self, *, keymaster=True):
         # Read the existing environment through a read-only bounded env alias.
         with self.region('env') as env:
             config = self.job/'fw_env.config'
@@ -173,7 +194,8 @@ class Reader:
             prefix = stream.read(12288)
             maximum, slots, _ = metadata_geometry(prefix)
             raw = prefix + stream.read(2*maximum*slots)
-            for name in ('system', 'vendor'):
+            # Unencrypted firmware needs no vendor Keymaster TA or TEE session.
+            for name in (('system', 'vendor') if keymaster else ('system',)):
                 for backup in (False, True):
                     try:
                         extents = vendor_extents(raw, size(device), slot, backup, partition_prefix=name)
@@ -197,57 +219,90 @@ class Reader:
             raise ValueError('当前支持 4 Pro / 6S 原厂安卓 11 的配对存储')
         return props
 
+    @stage('data.index', '读取安卓文件系统索引（用户态 ext4）')
+    def index(self, device):
+        # Never mount userdata: casefold can be present even when the CE
+        # kernel lacks CONFIG_UNICODE. The bundled libext2fs tool handles it.
+        manifest = self.job/'manifest.jsonl'
+        def limits():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (64*1024**2, 64*1024**2))
+        import subprocess
+        tool = self.job/'full-manifest'
+        shutil.copyfile(NATIVE, tool)
+        tool.chmod(0o700)
+        with manifest.open('wb') as output:
+            proc = subprocess.run([str(tool), str(device)], stdout=output,
+                                  stderr=subprocess.DEVNULL, timeout=90, preexec_fn=limits)
+        if proc.returncode:
+            raise ValueError('只读安卓文件系统索引失败（工具退出码 %d）' % proc.returncode)
+        rows = {}
+        with manifest.open() as source:
+            info = json.loads(next(source))['super']
+            if info['block_size'] != 4096:
+                raise ValueError('当前 data 文件系统块大小尚未支持')
+            if not 0 < info['block_count'] <= size(device)//4096:
+                raise ValueError('安卓 data 文件系统超出只读分区边界')
+            for line in source:
+                row = json.loads(line)
+                if row['inode'] in rows:
+                    raise ValueError('安卓文件系统索引包含重复 inode')
+                rows[row['inode']] = row
+                if len(rows) > 200000:
+                    raise ValueError('安卓文件系统索引超过内存读取限制')
+        if 2 not in rows:
+            raise ValueError('安卓文件系统索引缺少根目录')
+        features = info['features']
+        log('filesystem', 'data.index', reader='userspace-ext4', inode_count=len(rows),
+            casefold=bool(features[1] & 0x20000))
+        return rows
+
+    @stage('bluetooth.read', '读取并转换安卓蓝牙配对')
+    def read_pairings(self, filesystem):
+        for parts in (('misc', 'bluedroid', 'bt_config.conf'),
+                      ('misc', 'bluetooth', 'bt_config.conf')):
+            try:
+                row = filesystem.lookup(*parts)
+            except KeyError:
+                continue
+            # No .bak substitution, including on unencrypted firmware.
+            data = filesystem.read(row).decode('utf-8')
+            result = parse_android(data)
+            result['source'] = '/data/' + '/'.join(parts)
+            return result
+        raise ValueError('安卓当前蓝牙配对配置不存在')
+
+    def plain_pairings(self):
+        with self.region('userdata') as raw:
+            filesystem = Filesystem(raw, raw, self.index(raw))
+            try:
+                # No master key is installed. Filesystem explicitly rejects
+                # encrypted directories/files rather than treating them as text.
+                return self.read_pairings(filesystem)
+            finally:
+                filesystem.close()
+
     def pairings(self, props):
-        key = unwrap_key(self.job/'metadata-key', props)
+        with stage('key.metadata', '解封安卓元数据密钥'):
+            key = unwrap_key(self.job/'metadata-key', props)
         try:
             with self.region('userdata') as raw:
                 table = ('0 %d crypt aes-xts-plain64 %s 0 %s 0 2 sector_size:4096 iv_large_sectors'
                          % (size(raw)//512, key.hex(), raw))
-                with self.mapping(table, size(raw)) as mapped:
+                with stage('data.decrypt', '建立安卓 data 只读解密映射'), self.mapping(table, size(raw)) as mapped:
                     del table
                     with mapped.open('rb', buffering=0) as stream:
                         if stream.read(4096)[1080:1082] != b'\x53\xef':
                             raise ValueError('无法解密安卓 data 元数据')
-                    manifest = self.job/'manifest.jsonl'
-                    def limits():
-                        resource.setrlimit(resource.RLIMIT_FSIZE, (64*1024**2, 64*1024**2))
-                    import subprocess
-                    tool = self.job/'full-manifest'
-                    shutil.copyfile(NATIVE, tool)
-                    tool.chmod(0o700)
-                    with manifest.open('wb') as output:
-                        proc = subprocess.run([str(tool), str(mapped)], stdout=output,
-                                              stderr=subprocess.DEVNULL, timeout=90, preexec_fn=limits)
-                    if proc.returncode:
-                        raise ValueError('只读安卓文件系统索引失败')
-                    rows = {}
-                    with manifest.open() as source:
-                        if json.loads(next(source))['super']['block_size'] != 4096:
-                            raise ValueError('当前 data 文件系统块大小尚未支持')
-                        for line in source:
-                            row = json.loads(line)
-                            rows[row['inode']] = row
-                            if len(rows) > 200000:
-                                raise ValueError('安卓文件系统索引超过内存读取限制')
-                    filesystem = Filesystem(mapped, raw, rows)
+                    filesystem = Filesystem(mapped, raw, self.index(mapped))
                     master = None
                     try:
-                        record = {name: filesystem.read(filesystem.lookup('unencrypted', 'key', name))
-                                  for name in ('version', 'stretching', 'encrypted_key', 'keymaster_key_blob', 'secdiscardable')}
-                        master = unwrap_key(record, props)
-                        filesystem.master = master
-                        context(filesystem.lookup('misc'), master)
-                        for parts in (('misc', 'bluedroid', 'bt_config.conf'),
-                                      ('misc', 'bluetooth', 'bt_config.conf')):
-                            try:
-                                data = filesystem.read(filesystem.lookup(*parts)).decode('utf-8')
-                            except KeyError:
-                                continue
-                            # Never silently substitute a possibly stale .bak pairing.
-                            result = parse_android(data)
-                            result['source'] = '/data/' + '/'.join(parts)
-                            return result
-                        raise ValueError('安卓当前蓝牙配对配置不存在')
+                        with stage('key.fscrypt', '读取并解封安卓文件加密密钥'):
+                            record = {name: filesystem.read(filesystem.lookup('unencrypted', 'key', name))
+                                      for name in ('version', 'stretching', 'encrypted_key', 'keymaster_key_blob', 'secdiscardable')}
+                            master = unwrap_key(record, props)
+                            filesystem.master = master
+                            context(filesystem.lookup('misc'), master)
+                        return self.read_pairings(filesystem)
                     finally:
                         if master is not None:
                             master[:] = bytes(len(master))
@@ -259,20 +314,27 @@ class Reader:
 def acquire(job):
     identity = preflight()
     reader = Reader(job, identity)
-    before = reader.key_copies()
-    props = reader.android_files()
-    # Load only the kernel's existing crypto module; no driver or firmware install.
-    run(['modprobe', 'dm-crypt'])
-    try:
-        with factory_keymaster(job):
-            result = reader.pairings(props)
-    finally:
-        after = {}
-        for name in before:
-            with reader.region(name) as source:
-                after[name] = digest(source)
-        if before != after:
-            raise ValueError('原厂 metadata / TEE 分区发生变化，已停止导入')
+    plain = reader.plain_data()
+    props = reader.android_files(keymaster=not plain)
+    if plain:
+        result = reader.plain_pairings()
+    else:
+        before = reader.key_copies()
+        # Load only the kernel's existing crypto module; no driver or firmware install.
+        with stage('crypto.module', '加载系统解密模块'):
+            run(['modprobe', 'dm-crypt'])
+        try:
+            with factory_keymaster(job):
+                result = reader.pairings(props)
+        finally:
+            with stage('android.verify', '核对原安卓密钥分区保持不变'):
+                after = {}
+                for name in before:
+                    with reader.region(name) as source:
+                        after[name] = digest(source)
+                if before != after:
+                    raise ValueError('原厂 metadata / TEE 分区发生变化，已停止导入')
     result.update(branch=identity['branch'], model=props['ro.product.system.model'],
+                  data_format='plain-ext4' if plain else 'metadata-encrypted',
                   android_unchanged=True, tee_restored=(job/'tee-restored').exists())
     return result

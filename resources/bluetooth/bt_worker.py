@@ -15,6 +15,7 @@ import uuid
 
 from bt_pairing import mac, merged_info, same_info
 from bt_support import BASE, atomic, job_path, locked, run
+import bt_diagnostics as diagnostic
 
 STORAGE = Path('/storage/.cache/bluetooth')
 BACKUPS = Path('/storage/.cache/aurora-android-bluetooth/backups')
@@ -41,13 +42,19 @@ def check_tree(path):
                 raise ValueError('蓝牙配对目录含异常文件')
 
 
+@diagnostic.stage('adapter.check', '核对安卓与 CE 蓝牙主机地址')
 def adapter_present(host):
     output = run(['bluetoothctl', 'list']).decode(errors='replace')
     addresses = re.findall(r'^Controller ((?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})\b', output, re.MULTILINE)
+    diagnostic.log('addresses', 'adapter.check', android_address=host, ce_addresses=addresses[:8])
     if sum(value.upper() == host for value in addresses) != 1:
-        raise ValueError('安卓与 CE 蓝牙主机地址不匹配，请先确认使用同一个板载适配器')
+        error = ValueError('安卓与 CE 蓝牙主机地址不匹配，请先确认使用同一个板载适配器'
+                           '\n安卓：%s\nCE：%s' % (host, ', '.join(addresses[:8]) or '未发现适配器'))
+        error._bt_context = {'android_address': host, 'ce_addresses': addresses[:8]}
+        raise error
 
 
+@diagnostic.stage('ce.plan', '比较 CE 配对与导入记录')
 def operations(payload):
     host = mac(payload['host'])
     real_directory(STORAGE)
@@ -94,6 +101,7 @@ def cleanup_secrets(job):
             path.unlink()
 
 
+@diagnostic.stage('cleanup', '清理临时蓝牙导入任务')
 def discard(value):
     job = job_path(value)
     if (job/'tee-state.json').exists() and not (job/'tee-restored').exists():
@@ -105,6 +113,7 @@ def discard(value):
     shutil.rmtree(job)
 
 
+@diagnostic.stage('prepare', '读取安卓蓝牙配对')
 def prepare():
     from bt_android import acquire
     BASE.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -121,25 +130,34 @@ def prepare():
         # Expiry is armed before any secret acquisition, also covering failures.
         runtime = job/'runtime'
         runtime.mkdir(mode=0o700)
-        for name in ('bt_worker.py', 'bt_pairing.py', 'bt_support.py', 'bt_tee_restore.py'):
+        for name in ('bt_worker.py', 'bt_pairing.py', 'bt_support.py', 'bt_tee_restore.py', 'bt_diagnostics.py'):
             shutil.copyfile(ROOT/name, runtime/name)
         run(['systemd-run', '--unit=aurora-bt-expire-'+job.name, '--on-active=15m',
              '/usr/bin/python3', runtime/'bt_worker.py', 'expire', job])
         payload = acquire(job)
+        diagnostic.log('source', 'prepare', branch=payload['branch'], model=payload['model'],
+                       data_format=payload.get('data_format'),
+                       saved_count=payload['saved_peer_count'], skipped_count=len(payload['skipped']))
         adapter_present(payload['host'])
         entries = operations(payload)
         atomic(job/'records.json', payload)
         plan = {'job': str(job), 'boot_id': boot_id(), 'created_unix': time.time(),
                 'host': payload['host'], 'model': payload['model'], 'branch': payload['branch'],
                 'source': payload['source'], 'devices': public_entries(entries),
+                'data_format': payload.get('data_format'),
                 'skipped': payload['skipped'], 'saved_peer_count': payload['saved_peer_count'],
                 'android_unchanged': payload['android_unchanged'], 'tee_restored': payload['tee_restored']}
         atomic(job/'plan.json', plan)
         cleanup_secrets(job)
         return plan
-    except Exception:
+    except Exception as error:
+        diagnostic.failure(error)
         if not (job/'tee-state.json').exists() or (job/'tee-restored').exists():
-            discard(job)
+            try:
+                discard(job)
+            except Exception as cleanup_error:
+                diagnostic.failure(cleanup_error)
+                error._bt_cleanup_error = diagnostic.details(cleanup_error)
         raise
 
 
@@ -168,6 +186,7 @@ def write_info(path, content):
     temporary.replace(path)
 
 
+@diagnostic.stage('ce.backup', '备份将被覆盖的 CE 配对')
 def snapshot(directory, entries, backup):
     manifest = []
     for entry in entries:
@@ -186,6 +205,7 @@ def snapshot(directory, entries, backup):
     return manifest
 
 
+@diagnostic.stage('ce.rollback', '回滚 CE 配对备份')
 def restore_snapshot(directory, manifest, backup):
     for item in manifest:
         target, cache = directory/item['peer'], directory/'cache'/item['peer']
@@ -201,6 +221,7 @@ def restore_snapshot(directory, manifest, backup):
             shutil.copyfile(backup/item['peer']/'cache', cache)
 
 
+@diagnostic.stage('apply', '导入所选安卓蓝牙配对')
 def apply(value, peers=None):
     job = job_path(value)
     plan = json.loads((job/'plan.json').read_text())
@@ -229,23 +250,26 @@ def apply(value, peers=None):
     manifest = None
     directory = STORAGE/payload['host']
     try:
-        if helper_active:
-            run(['systemctl', 'stop', 'gremote-reconnect.service'], timeout=40)
-        if native_active:
-            run(['systemctl', 'stop', 'bluetooth.service'], timeout=40)
+        with diagnostic.stage('services.pause', '暂停蓝牙连接以写入配对'):
+            if helper_active:
+                run(['systemctl', 'stop', 'gremote-reconnect.service'], timeout=40)
+            if native_active:
+                run(['systemctl', 'stop', 'bluetooth.service'], timeout=40)
         # Read native files after bluetoothd has flushed its latest state.
         entries = operations(payload)
         changes = [entry for entry in entries if entry['action'] != 'unchanged']
         manifest = snapshot(directory, changes, backup)
-        for entry in changes:
-            target = directory/entry['peer']
-            write_info(target/'info', entry['content'])
-            for stale in (target/'attributes', target/'ccc', directory/'cache'/entry['peer']):
-                if stale.exists() and not stale.is_file():
-                    raise ValueError('目标设备缓存类型异常')
-                stale.unlink(missing_ok=True)
+        with diagnostic.stage('ce.write', '写入所选 CE 配对并清理旧缓存'):
+            for entry in changes:
+                target = directory/entry['peer']
+                write_info(target/'info', entry['content'])
+                for stale in (target/'attributes', target/'ccc', directory/'cache'/entry['peer']):
+                    if stale.exists() and not stale.is_file():
+                        raise ValueError('目标设备缓存类型异常')
+                    stale.unlink(missing_ok=True)
         if native_active:
-            run(['systemctl', 'start', 'bluetooth.service'], timeout=40)
+            with diagnostic.stage('services.start', '恢复原生蓝牙服务'):
+                run(['systemctl', 'start', 'bluetooth.service'], timeout=40)
         atomic(backup/'manifest.json', {'host': directory.name, 'devices': manifest, 'status': 'imported'})
     except Exception:
         if manifest is not None:
@@ -255,10 +279,11 @@ def apply(value, peers=None):
             atomic(backup/'manifest.json', {'host': directory.name, 'devices': manifest, 'status': 'rolled_back'})
         raise
     finally:
-        if native_active:
-            run(['systemctl', 'start', 'bluetooth.service'], timeout=40)
-        if helper_active:
-            run(['systemctl', 'start', 'gremote-reconnect.service'], timeout=40)
+        with diagnostic.stage('services.restore', '恢复蓝牙服务原状态'):
+            if native_active:
+                run(['systemctl', 'start', 'bluetooth.service'], timeout=40)
+            if helper_active:
+                run(['systemctl', 'start', 'gremote-reconnect.service'], timeout=40)
     return {'imported': len(changes), 'unchanged': len(entries)-len(changes),
             'devices': public_entries(entries), 'bluetooth_restarted': native_active,
             'backup': str(backup)}
@@ -277,6 +302,7 @@ def main():
         command.add_argument('job')
     args = parser.parse_args()
     os.umask(0o077)
+    diagnostic.log('invoked', 'worker', action=args.action)
     try:
         with locked():
             if args.action == 'prepare':
@@ -291,10 +317,11 @@ def main():
                 # Do not stop the currently executing expiry service itself.
                 discard(args.job)
                 result = {'discarded': True}
+        diagnostic.log('complete', 'worker', action=args.action)
         print(json.dumps(result, ensure_ascii=False))
     except Exception as error:
-        message = str(error) if type(error) is ValueError else '蓝牙配对导入未完成，请检查当前系统与任务状态。'
-        print(json.dumps({'error': message}, ensure_ascii=False))
+        info = diagnostic.failure(error)
+        print(json.dumps({'error': diagnostic.message(error), 'diagnostic': info}, ensure_ascii=False))
         return 1
     return 0
 

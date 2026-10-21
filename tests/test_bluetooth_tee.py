@@ -21,6 +21,7 @@ class LayoutTests(unittest.TestCase):
             base = Path(temporary)
             paths = {name: base/name for name in ('NATIVE', 'PIDFILE', 'PROC', 'RELEASE', 'NG_LINK',
                                                  'NO_LINK', 'NO_LIBRARY', 'STOCK_TAS')}
+            paths['NATIVE'] = base/'tee-supplicant'
             for name, path in paths.items():
                 stack.enter_context(patch.object(t, name, path))
             paths['NATIVE'].write_bytes(b'fixture')
@@ -69,6 +70,31 @@ class LayoutTests(unittest.TestCase):
             paths['NO_LINK'].symlink_to(paths['STOCK_TAS'])
             self.assertEqual(t.configuration()['mode'], 'no')
 
+    def test_native_short_argv_is_accepted_on_ng_and_no(self):
+        for branch in ('Amlogic-ng', 'Amlogic-no'):
+            with self.subTest(branch=branch), self.runtime(branch) as (paths, proc, argv):
+                (proc/'cmdline').write_bytes(b'tee-supplicant\0')
+                result = t.configuration()
+                self.assertEqual(result['mode'], branch.removeprefix('Amlogic-'))
+                self.assertEqual(result['original_argv'], ['tee-supplicant'])
+                self.assertEqual(result['original_executable'], str(paths['NATIVE']))
+
+    def test_native_extra_arguments_remain_rejected(self):
+        for branch in ('Amlogic-ng', 'Amlogic-no'):
+            with self.subTest(branch=branch), self.runtime(branch) as (paths, proc, argv):
+                (proc/'cmdline').write_bytes(b'tee-supplicant\0--unexpected\0')
+                with self.assertRaisesRegex(ValueError, '启动'):
+                    t.configuration()
+
+    def test_short_argv_never_bypasses_the_executable_check(self):
+        for branch in ('Amlogic-ng', 'Amlogic-no'):
+            with self.subTest(branch=branch), self.runtime(branch) as (paths, proc, argv):
+                (proc/'cmdline').write_bytes(b'tee-supplicant\0')
+                (proc/'exe').unlink()
+                (proc/'exe').symlink_to('/unrelated/program')
+                with self.assertRaisesRegex(ValueError, '启动'):
+                    t.configuration()
+
     def test_no_rejects_unrecognized_android_command(self):
         with self.runtime('Amlogic-no', android=True) as (paths, proc, argv):
             (proc/'cmdline').write_bytes(b'/system/bin/bootstrap/linker\0/vendor/bin/other\0')
@@ -111,16 +137,15 @@ class RecoveryTests(unittest.TestCase):
                 r.restore_link(link, None, '/private/job/tas')
             self.assertTrue(link.is_dir())
 
-    def test_no_watchdog_restores_linker_environment_pid_and_marks_completion(self):
+    def exercise_watchdog(self, argv, executable):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             job = base/'job'
             job.mkdir(mode=0o700)
             link, pidfile = base/'optee_armtz', base/'native.pid'
             link.symlink_to(job/'tas')
-            argv = ['/system/bin/bootstrap/linker', '/vendor/bin/tee-supplicant']
             state = {'ta_link': str(link), 'original_link': None, 'original_pid': 100,
-                     'original_executable': '/android/system/system/bin/bootstrap/linker',
+                     'original_executable': executable,
                      'original_argv': argv, 'original_env': {'LD_LIBRARY_PATH': '/system/lib:/vendor/lib'},
                      'store_alias': None}
             (job/'tee-state.json').write_text(json.dumps(state))
@@ -139,8 +164,16 @@ class RecoveryTests(unittest.TestCase):
                 r.restore(job)
             popen.assert_called_once()
             self.assertEqual(popen.call_args.args[0], argv)
+            self.assertEqual(popen.call_args.kwargs['executable'], executable)
             self.assertEqual(popen.call_args.kwargs['env']['LD_LIBRARY_PATH'], '/system/lib:/vendor/lib')
             self.assertNotIn('LD_PRELOAD', popen.call_args.kwargs['env'])
             self.assertEqual(pidfile.read_text().strip(), '200')
             self.assertTrue((job/'tee-restored').is_file())
             self.assertFalse(link.is_symlink())
+
+    def test_no_watchdog_restores_linker_environment_pid_and_marks_completion(self):
+        self.exercise_watchdog(['/system/bin/bootstrap/linker', '/vendor/bin/tee-supplicant'],
+                               '/android/system/system/bin/bootstrap/linker')
+
+    def test_native_short_name_restoration_uses_the_verified_absolute_executable(self):
+        self.exercise_watchdog(['tee-supplicant'], '/usr/sbin/tee-supplicant')

@@ -81,7 +81,7 @@ def restore(job):
             for name in ('LD_LIBRARY_PATH', 'LD_PRELOAD'):
                 environment.pop(name, None)
             environment.update(state.get('original_env', {}))
-            proc = subprocess.Popen(state['original_argv'], env=environment, stdout=subprocess.DEVNULL,
+            proc = subprocess.Popen(state['original_argv'], executable=native, env=environment, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, start_new_session=True)
             current_pid.write_text(str(proc.pid) + '\n')
             time.sleep(.5)

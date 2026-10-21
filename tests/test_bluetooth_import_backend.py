@@ -60,9 +60,30 @@ class UITests(unittest.TestCase):
         path = Path(__file__).resolve().parents[1]/'resources/lib/bluetooth_import_ui.py'
         spec = importlib.util.spec_from_file_location('bt_import_test_ui', path)
         ui = importlib.util.module_from_spec(spec)
-        with patch.dict(sys.modules, {'xbmcgui': types.SimpleNamespace()}):
+        with patch.dict(sys.modules, {'xbmcgui': types.SimpleNamespace(), 'xbmc': MagicMock()}):
             spec.loader.exec_module(ui)
         return ui
+
+    def test_worker_diagnostics_reach_kodi_and_utf8_mode_is_explicit(self):
+        ui = self.load()
+        entry = {'event': 'error', 'stage': 'android.metadata.key', 'exception': 'FileNotFoundError', 'errno': 2}
+        result = types.SimpleNamespace(returncode=1, stdout='{"error":"metadata missing"}',
+            stderr=ui.LOG_PREFIX+__import__('json').dumps(entry)+'\nprivate-unstructured-output\n')
+        with patch.object(ui.subprocess, 'run', return_value=result) as run:
+            with self.assertRaisesRegex(ValueError, 'metadata missing'):
+                ui.call('prepare')
+        self.assertEqual(run.call_args.kwargs['env']['PYTHONUTF8'], '1')
+        message = ui.xbmc.log.call_args.args[0]
+        self.assertIn('android.metadata.key', message)
+        self.assertNotIn('private-unstructured-output', message)
+
+    def test_invalid_worker_response_reports_the_exit_code(self):
+        ui = self.load()
+        result = types.SimpleNamespace(returncode=-9, stdout='', stderr='private-unstructured-output')
+        with patch.object(ui.subprocess, 'run', return_value=result):
+            with self.assertRaisesRegex(ValueError, '退出码 -9'):
+                ui.call('prepare')
+        self.assertNotIn('private-unstructured-output', str(ui.xbmc.log.call_args_list))
 
     def test_cancel_discards_ram_bonds_without_apply(self):
         ui = self.load()

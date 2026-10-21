@@ -61,6 +61,7 @@ class Filesystem:
     def children(self, row):
         if not stat.S_ISDIR(row['mode']):
             raise ValueError('Expected directory')
+        self.require_key(row)
         found = {}
         for inode, _, name in row['entries']:
             if name in ('2e', '2e2e'):
@@ -80,6 +81,7 @@ class Filesystem:
     def read(self, row):
         if not stat.S_ISREG(row['mode']) or not 0 < row['size'] <= 4 * 1024**2:
             raise ValueError('Unsupported file')
+        self.require_key(row)
         count = (row['size'] + 4095) // 4096
         blocks = {}
         if any(extent[3] for extent in row['extents']):
@@ -102,6 +104,10 @@ class Filesystem:
                 block = cipher('xts(aes)', key, logical.to_bytes(16, 'little'), block, False)
             result.append(block)
         return b''.join(result)[:row['size']]
+
+    def require_key(self, row):
+        if row['flags'] & 0x800 and self.master is None:
+            raise ValueError('安卓文件或目录仍有文件级加密，当前读取方式缺少对应密钥；此固件格式尚未支持')
 
     def close(self):
         os.close(self.metadata)
