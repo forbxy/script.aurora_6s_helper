@@ -111,6 +111,41 @@ class UITests(unittest.TestCase):
         dialog.yesno.assert_not_called()
         self.assertIn('--confirm', call.call_args.args)
 
+    def test_broadcom_mismatch_requires_explicit_address_confirmation(self):
+        for accepted in (False, True):
+            with self.subTest(accepted=accepted):
+                ui = self.load()
+                dialog, progress = MagicMock(), MagicMock()
+                dialog.multiselect.return_value = [0]
+                dialog.yesno.return_value = accepted
+                plan = {'job':'/run/example','devices':[{'name':'Remote','peer':'11:22:33:44:55:66',
+                    'technology':'LE','action':'add'}], 'skipped':[],
+                    'address_change':{'old_address':'70:4A:0E:AC:8C:AF','android_address':'22:22:B4:16:6B:F5'}}
+                results = [plan, {'imported':1,'unchanged':0,'address_change':True}] if accepted else [plan,{}]
+                with patch.object(ui.xbmcgui,'Dialog',return_value=dialog,create=True), \
+                     patch.object(ui.xbmcgui,'DialogProgressBG',return_value=progress,create=True), \
+                     patch.object(ui,'call',side_effect=results) as call:
+                    ui.main()
+                self.assertIn('原 CE 配对会保留',dialog.yesno.call_args.args[1])
+                if accepted:
+                    self.assertEqual([item.args[0] for item in call.call_args_list],['prepare','apply'])
+                    self.assertIn('--align-address',call.call_args.args)
+                    self.assertIn('重启后使用安卓',dialog.ok.call_args.args[1])
+                else:
+                    self.assertEqual([item.args[0] for item in call.call_args_list],['prepare','discard'])
+
+    def test_address_restore_shows_addresses_and_requires_confirmation(self):
+        ui = self.load()
+        dialog = MagicMock()
+        dialog.yesno.return_value=True
+        saved={'old_address':'70:4A:0E:AC:8C:AF','android_address':'22:22:B4:16:6B:F5'}
+        with patch.object(ui.xbmcgui,'Dialog',return_value=dialog,create=True), \
+             patch.object(ui,'call',side_effect=[saved,{}]) as call:
+            ui.restore_address()
+        self.assertEqual(call.call_args.args,('restore-address','--confirm'))
+        self.assertIn('70:4A:0E:AC:8C:AF',dialog.yesno.call_args.args[1])
+        self.assertIn('重启系统',dialog.ok.call_args.args[1])
+
     def test_unavailable_record_is_visible_named_and_not_selected_by_default(self):
         ui = self.load()
         dialog, progress = MagicMock(), MagicMock()

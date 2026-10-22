@@ -16,6 +16,7 @@ import uuid
 from bt_pairing import mac, merged_info, same_info
 from bt_support import BASE, atomic, job_path, locked, run
 import bt_diagnostics as diagnostic
+import bt_address
 
 STORAGE = Path('/storage/.cache/bluetooth')
 BACKUPS = Path('/storage/.cache/aurora-android-bluetooth/backups')
@@ -44,22 +45,32 @@ def check_tree(path):
 
 @diagnostic.stage('adapter.check', '核对安卓与 CE 蓝牙主机地址')
 def adapter_present(host):
+    addresses = controller_addresses()
+    if sum(value.upper() == host for value in addresses) != 1:
+        raise address_mismatch(host, addresses)
+
+
+def controller_addresses():
     output = run(['bluetoothctl', 'list']).decode(errors='replace')
     addresses = re.findall(r'^Controller ((?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})\b', output, re.MULTILINE)
+    return [value.upper() for value in addresses]
+
+
+def address_mismatch(host, addresses):
     diagnostic.log('addresses', 'adapter.check', android_address=host, ce_addresses=addresses[:8])
-    if sum(value.upper() == host for value in addresses) != 1:
-        error = ValueError('安卓与 CE 蓝牙主机地址不匹配，请先确认使用同一个板载适配器'
-                           '\n安卓：%s\nCE：%s' % (host, ', '.join(addresses[:8]) or '未发现适配器'))
-        error._bt_context = {'android_address': host, 'ce_addresses': addresses[:8]}
-        raise error
+    error = ValueError('安卓与 CE 蓝牙主机地址不匹配，请先确认使用同一个板载适配器'
+                       '\n安卓：%s\nCE：%s' % (host, ', '.join(addresses[:8]) or '未发现适配器'))
+    error._bt_context = {'android_address': host, 'ce_addresses': addresses[:8]}
+    return error
 
 
 @diagnostic.stage('ce.plan', '比较 CE 配对与导入记录')
-def operations(payload):
+def operations(payload, *, allow_missing_host=False):
     host = mac(payload['host'])
     real_directory(STORAGE)
     directory = STORAGE/host
-    real_directory(directory)
+    if not allow_missing_host or directory.exists() or directory.is_symlink():
+        real_directory(directory)
     result = []
     for record in payload['records']:
         peer = mac(record['peer'])
@@ -84,6 +95,23 @@ def operations(payload):
 
 def public_entries(entries):
     return [{key: value for key, value in entry.items() if key != 'content'} for entry in entries]
+
+
+@diagnostic.stage('adapter.check', '核对安卓与 CE 蓝牙主机地址')
+def address_plan(payload):
+    observed = controller_addresses()
+    host = payload['host']
+    diagnostic.log('addresses', 'adapter.check', android_address=host, ce_addresses=observed[:8])
+    if observed.count(host) == 1:
+        return None
+    error = address_mismatch(host, observed)
+    if len(observed) != 1:
+        raise error
+    try:
+        return bt_address.plan(payload, observed[0])
+    except ValueError as unsupported:
+        error.args = (str(error)+'\n无法自动对齐：'+str(unsupported),)
+        raise error from None
 
 
 def cleanup_secrets(job):
@@ -130,7 +158,7 @@ def prepare():
         # Expiry is armed before any secret acquisition, also covering failures.
         runtime = job/'runtime'
         runtime.mkdir(mode=0o700)
-        for name in ('bt_worker.py', 'bt_pairing.py', 'bt_support.py', 'bt_tee_restore.py', 'bt_diagnostics.py'):
+        for name in ('bt_worker.py', 'bt_pairing.py', 'bt_support.py', 'bt_tee_restore.py', 'bt_diagnostics.py', 'bt_address.py'):
             shutil.copyfile(ROOT/name, runtime/name)
         run(['systemd-run', '--unit=aurora-bt-expire-'+job.name, '--on-active=15m',
              '/usr/bin/python3', runtime/'bt_worker.py', 'expire', job])
@@ -138,13 +166,14 @@ def prepare():
         diagnostic.log('source', 'prepare', branch=payload['branch'], model=payload['model'],
                        data_format=payload.get('data_format'),
                        saved_count=payload['saved_peer_count'], skipped_count=len(payload['skipped']))
-        adapter_present(payload['host'])
-        entries = operations(payload)
+        change = address_plan(payload)
+        entries = operations(payload, allow_missing_host=bool(change))
         atomic(job/'records.json', payload)
         plan = {'job': str(job), 'boot_id': boot_id(), 'created_unix': time.time(),
                 'host': payload['host'], 'model': payload['model'], 'branch': payload['branch'],
                 'source': payload['source'], 'devices': public_entries(entries),
                 'data_format': payload.get('data_format'),
+                'address_change': change,
                 'skipped': payload['skipped'], 'saved_peer_count': payload['saved_peer_count'],
                 'android_unchanged': payload['android_unchanged'], 'tee_restored': payload['tee_restored']}
         atomic(job/'plan.json', plan)
@@ -222,21 +251,28 @@ def restore_snapshot(directory, manifest, backup):
 
 
 @diagnostic.stage('apply', '导入所选安卓蓝牙配对')
-def apply(value, peers=None):
+def apply(value, peers=None, *, align_address=False):
     job = job_path(value)
     plan = json.loads((job/'plan.json').read_text())
     if plan['boot_id'] != boot_id() or not 0 <= time.time()-plan['created_unix'] < 900:
         raise ValueError('读取结果已过期，请重新读取安卓配对')
     payload = json.loads((job/'records.json').read_text())
-    adapter_present(payload['host'])
+    change = plan.get('address_change')
+    if change:
+        if not align_address:
+            raise ValueError('需要先确认将 CE 蓝牙地址对齐到安卓地址')
+        if address_plan(payload) != change:
+            raise ValueError('蓝牙地址或初始化配置已变化，请重新读取')
+    else:
+        adapter_present(payload['host'])
     available = {record['peer'] for record in payload['records']}
     selected = available if peers is None else {mac(peer) for peer in peers}
     if not selected or not selected <= available:
         raise ValueError('未选择有效的安卓配对设备')
     payload['records'] = [record for record in payload['records'] if record['peer'] in selected]
-    entries = operations(payload)
+    entries = operations(payload, allow_missing_host=bool(change))
     changes = [entry for entry in entries if entry['action'] != 'unchanged']
-    if not changes:
+    if not changes and not change:
         return {'imported': 0, 'unchanged': len(entries), 'devices': public_entries(entries),
                 'bluetooth_restarted': False, 'backup': None}
     BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -249,6 +285,8 @@ def apply(value, peers=None):
     helper_active = service_active('gremote-reconnect.service')
     manifest = None
     directory = STORAGE/payload['host']
+    created_host = False
+    address_installed = False
     try:
         with diagnostic.stage('services.pause', '暂停蓝牙连接以写入配对'):
             if helper_active:
@@ -256,8 +294,11 @@ def apply(value, peers=None):
             if native_active:
                 run(['systemctl', 'stop', 'bluetooth.service'], timeout=40)
         # Read native files after bluetoothd has flushed its latest state.
-        entries = operations(payload)
+        entries = operations(payload, allow_missing_host=bool(change))
         changes = [entry for entry in entries if entry['action'] != 'unchanged']
+        if change and not directory.exists():
+            directory.mkdir(mode=0o700)
+            created_host = True
         manifest = snapshot(directory, changes, backup)
         with diagnostic.stage('ce.write', '写入所选 CE 配对并清理旧缓存'):
             for entry in changes:
@@ -267,16 +308,27 @@ def apply(value, peers=None):
                     if stale.exists() and not stale.is_file():
                         raise ValueError('目标设备缓存类型异常')
                     stale.unlink(missing_ok=True)
+        if change:
+            bt_address.install(change, backup)
+            address_installed = True
         if native_active:
             with diagnostic.stage('services.start', '恢复原生蓝牙服务'):
                 run(['systemctl', 'start', 'bluetooth.service'], timeout=40)
         atomic(backup/'manifest.json', {'host': directory.name, 'devices': manifest, 'status': 'imported'})
-    except Exception:
+    except Exception as error:
+        if address_installed:
+            try:
+                bt_address.rollback()
+            except Exception as rollback_error:
+                diagnostic.failure(rollback_error)
+                error._bt_address_recovery = str(bt_address.STATE)
         if manifest is not None:
             if native_active:
                 run(['systemctl', 'stop', 'bluetooth.service'], timeout=40)
             restore_snapshot(directory, manifest, backup)
             atomic(backup/'manifest.json', {'host': directory.name, 'devices': manifest, 'status': 'rolled_back'})
+        if created_host and not any(directory.iterdir()):
+            directory.rmdir()
         raise
     finally:
         with diagnostic.stage('services.restore', '恢复蓝牙服务原状态'):
@@ -286,7 +338,7 @@ def apply(value, peers=None):
                 run(['systemctl', 'start', 'gremote-reconnect.service'], timeout=40)
     return {'imported': len(changes), 'unchanged': len(entries)-len(changes),
             'devices': public_entries(entries), 'bluetooth_restarted': native_active,
-            'backup': str(backup)}
+            'backup': str(backup), 'address_change': bool(change), 'reboot_required': True}
 
 
 def main():
@@ -296,6 +348,10 @@ def main():
     command = sub.add_parser('apply')
     command.add_argument('job')
     command.add_argument('--peers', help='Selected peer addresses as a JSON array; defaults to all')
+    command.add_argument('--confirm', action='store_true', required=True)
+    command.add_argument('--align-address', action='store_true')
+    sub.add_parser('address-status')
+    command = sub.add_parser('restore-address')
     command.add_argument('--confirm', action='store_true', required=True)
     for name in ('discard', 'expire'):
         command = sub.add_parser(name)
@@ -311,8 +367,13 @@ def main():
                 peers = json.loads(args.peers) if args.peers is not None else None
                 if peers is not None and (not isinstance(peers, list) or not all(isinstance(peer, str) for peer in peers)):
                     raise ValueError('设备选择格式无效')
-                result = apply(args.job, peers)
+                result = apply(args.job, peers, align_address=args.align_address)
                 discard(args.job)
+            elif args.action == 'address-status':
+                saved = bt_address.state()
+                result = {key: saved[key] for key in ('old_address', 'android_address', 'backup')} if saved else {}
+            elif args.action == 'restore-address':
+                result = bt_address.rollback()
             else:
                 # Do not stop the currently executing expiry service itself.
                 discard(args.job)

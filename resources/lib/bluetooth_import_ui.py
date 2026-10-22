@@ -80,11 +80,22 @@ def main():
             dialog.ok('以下记录无法导入', '\n'.join(skip_reason(item) for item in unavailable))
         if not selected:
             return
+        change = plan.get('address_change')
+        if change and not dialog.yesno('对齐博通蓝牙主机地址',
+                '已确认板载 AP6275P 博通蓝牙。\nCE：%s\n安卓：%s\n'
+                '将备份配置，并在重启后使用安卓地址。原 CE 配对会保留；仅在 CE 配对的设备可能需要重新配对。'
+                '\n可在助手菜单恢复原地址。是否对齐地址并导入所选设备？' %
+                (change['old_address'], change['android_address']),
+                nolabel='取消', yeslabel='对齐并导入'):
+            return
         progress = xbmcgui.DialogProgressBG()
         progress.create(TITLE, '正在备份并导入；蓝牙连接可能短暂断开…')
         try:
             peers = json.dumps([devices[index]['peer'] for index in selected])
-            result = call('apply', job, '--peers', peers, '--confirm')
+            arguments = ['apply', job, '--peers', peers, '--confirm']
+            if change:
+                arguments.append('--align-address')
+            result = call(*arguments)
             job = None  # Successful apply has already removed private RAM material.
         finally:
             progress.close()
@@ -93,8 +104,25 @@ def main():
             message += '\n跳过 %d 个不支持或缺少认证的记录。' % len(plan['skipped'])
         if result.get('backup'):
             message += '\n覆盖前备份：' + result['backup']
+        if result.get('address_change'):
+            message += '\n已保存博通地址对齐配置，重启后使用安卓主机地址。'
         message += '\n请重启系统使配对信息生效，重启后再轻按设备按键唤醒并测试连接。'
         dialog.ok(TITLE, message)
     finally:
         if job:
             call('discard', job)
+
+
+def restore_address():
+    dialog = xbmcgui.Dialog()
+    saved = call('address-status')
+    if not saved:
+        dialog.ok(TITLE, '没有助手保存的蓝牙地址覆盖可恢复。')
+        return
+    if not dialog.yesno('恢复原 CE 蓝牙地址',
+            '当前对齐地址：%s\n恢复到：%s\n'
+            '原 CE 配对仍保留。恢复后导入的安卓设备可能无法回连，需要重启系统。' %
+            (saved['android_address'], saved['old_address']), nolabel='取消', yeslabel='恢复原地址'):
+        return
+    call('restore-address', '--confirm')
+    dialog.ok(TITLE, '已恢复原地址配置，请重启系统。安卓地址下的配对记录仍保留。')

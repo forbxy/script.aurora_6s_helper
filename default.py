@@ -23,10 +23,10 @@ def main():
     addon = xbmcaddon.Addon(ADDON_ID)
     choice = sys.argv[1] if len(sys.argv) > 1 else ''
     if not choice:
-        selected = dialog.select('极光 4 Pro / 6S 助手', ['修复硬件（自动识别 NG / NO）', '设置灯条（常规 / 播放）', 'eMMC 双系统与备份', '启动第一屏', '导入安卓蓝牙配对'])
+        selected = dialog.select('极光 4 Pro / 6S 助手', ['修复硬件（自动识别 NG / NO）', '设置灯条（常规 / 播放）', 'eMMC 双系统与备份', '启动第一屏', '导入安卓蓝牙配对', '恢复导入前的 CE 蓝牙地址'])
         if selected < 0:
             return
-        choice = ('repair', 'lights', 'emmc', 'logo', 'bluetooth-import')[selected]
+        choice = ('repair', 'lights', 'emmc', 'logo', 'bluetooth-import', 'bluetooth-address-restore')[selected]
         if choice == 'lights':
             action = dialog.select('灯条设置', ['色盘选色与灯光效果', '精确输入颜色值'])
             if action < 0:
@@ -36,6 +36,10 @@ def main():
     if choice == 'bluetooth-import':
         import bluetooth_import_ui
         bluetooth_import_ui.main()
+        return
+    if choice == 'bluetooth-address-restore':
+        import bluetooth_import_ui
+        bluetooth_import_ui.restore_address()
         return
     if choice == 'logo':
         import logo_ui

@@ -96,4 +96,6 @@ def message(error):
         summary += '\n未找到安卓元数据密钥目录，请确认安卓已正常初始化；当前固件也可能使用不同的加密布局。'
     if getattr(error, '_bt_cleanup_error', None):
         summary += '\n临时任务清理也未完成，具体原因见日志；请保留现有任务供恢复。'
+    if getattr(error, '_bt_address_recovery', None):
+        summary += '\n蓝牙地址配置恢复未完成，请勿重启；恢复记录：' + clean(error._bt_address_recovery)
     return summary + '\n阶段：' + value['stage']

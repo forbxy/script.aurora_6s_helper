@@ -45,7 +45,8 @@ def locked():
     # Coordinate with existing eMMC and Logo tasks, including the prepare step.
     with contextlib.ExitStack() as stack:
         for name in ('/run/aurora-android-bluetooth.lock', '/run/aurora-emmc-submit.lock',
-                     '/run/aurora-emmc-layout.lock', '/run/aurora-emmc-backup.lock'):
+                     '/run/aurora-emmc-layout.lock', '/run/aurora-emmc-backup.lock',
+                     '/run/aurora6s-repair.lock'):
             stream = stack.enter_context(open(name, 'a'))
             try:
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
