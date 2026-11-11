@@ -124,7 +124,8 @@ def metadata_check(old_dtb, new_dtb, new_mpt, report, target):
 
 
 def scanner(value):
-    for count in (24, 29, 31):
+    # NO 22.0-Piers_rc2 extends the official scanner through 0x23 (35).
+    for count in (24, 29, 31, 35):
         for source in (False, True):
             expected = scan_through(count)
             if source:expected = expected.replace('autoscr ${loadaddr}', 'source ${loadaddr}; autoscr ${loadaddr}')

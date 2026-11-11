@@ -34,9 +34,11 @@ class BootPolicyTests(unittest.TestCase):
                 self.assertEqual(policy.scanner(changes['cfgloademmc']),(29,source))
                 self.assertEqual(e,before)
     def test_wider_scanner_is_never_shortened(self):
-        for count in (29,31):
-            e=env();e['cfgloademmc']=scan_through(count)
-            self.assertEqual(repair.environment_changes(e,dual()['mpt']['partitions']),{})
+        for count in (29,31,35):
+            for source in (False,True):
+                e=env();e['cfgloademmc']=scan_through(count)
+                if source:e['cfgloademmc']=e['cfgloademmc'].replace('autoscr ${loadaddr}','source ${loadaddr}; autoscr ${loadaddr}')
+                self.assertEqual(repair.environment_changes(e,dual()['mpt']['partitions']),{})
     def test_unknown_scripts_or_pending_android_selection_rejected(self):
         for key,value in [('cfgloademmc','echo custom'),('bootcmd','run custom'),('bootfromnand','1'),('active_slot','garbage')]:
             e=env();e[key]=value

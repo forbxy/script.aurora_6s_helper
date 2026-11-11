@@ -69,7 +69,7 @@ class PolicyTests(unittest.TestCase):
                     with self.assertRaises(ValueError):worker.submit(action,reset=reset,risk=risk)
                     assess.assert_not_called()
     def test_env_only_scanner_changes(self):
-        for count in (24,29,31):
+        for count in (24,29,31,35):
             for source in (False,True):
                 scan=scan_through(count)
                 if source:scan=scan.replace('autoscr ${loadaddr}','source ${loadaddr}; autoscr ${loadaddr}')

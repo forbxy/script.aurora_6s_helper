@@ -30,6 +30,9 @@ REVIEWED_NG_SHA256 = '5bbb58b16e3c41081fb1b3e2abd9ddfdf0d8b0e4116e985e0500013028
 # NO 22.0-Piers_devel_20261014005959: config.ini overrides rootopt before
 # both initargs/bootargs and the AVB storeboot arguments are constructed.
 REVIEWED_NO_AVB_SHA256 = '6c7ba555e0e88be73352553c11cd7fbcb1b2d57c45ca3e00b1df0c9858efea87'
+# NO 22.0-Piers_rc2: the ce_dual_system rootopt default still precedes
+# config.ini, whose internal paths reach initargs; logoaddr is also preserved.
+REVIEWED_NO_RC2_SHA256 = '7d78d771ee4eaf1f0aff8f9012d72ea0a1cd93df529bbefd6fcbf2dea9410b7f'
 
 
 def decode_cfgload(raw):
@@ -49,7 +52,7 @@ def decode_cfgload(raw):
 
 def validate_stock_cfgload(raw):
     text = decode_cfgload(raw)
-    if hashlib.sha256(text.encode()).hexdigest() not in (REVIEWED_SCRIPT_SHA256, REVIEWED_NG_SHA256, REVIEWED_NO_AVB_SHA256):
+    if hashlib.sha256(text.encode()).hexdigest() not in (REVIEWED_SCRIPT_SHA256, REVIEWED_NG_SHA256, REVIEWED_NO_AVB_SHA256, REVIEWED_NO_RC2_SHA256):
         raise ValueError('Unreviewed stock cfgload; review config.ini import ordering first')
     return raw
 
