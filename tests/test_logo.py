@@ -21,6 +21,19 @@ try:
 except ImportError:
  Image=None
 
+
+class RGB565DitherTests(unittest.TestCase):
+    def test_intermediate_channel_values_keep_their_average(self):
+        size = (32, 32)
+        for max_code, sample in ((31, 4), (63, 2)):
+            with self.subTest(max_code=max_code):
+                samples = bytes([sample]) * (size[0] * size[1])
+                codes = codec._dither_channel(samples, size, max_code)
+                self.assertEqual(set(codes), {0, 1})
+                average = sum(code * 255 // max_code for code in codes) / len(codes)
+                self.assertAlmostEqual(average, sample, delta=0.1)
+
+
 class LogoCodecTests(unittest.TestCase):
  def setUp(self):self.raw=codec.stock(ROOT/'stock-logo.img.gz')
  def test_stock_hash_and_roundtrip(self):

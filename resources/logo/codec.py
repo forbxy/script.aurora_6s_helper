@@ -122,15 +122,65 @@ def decode(data):
     return canvas
 
 
-def rgb565(image):
-    if image.size != (1920,1080):raise ValueError('启动图像尺寸必须为 1920×1080')
-    # Match the stock 56-byte DIB, BI_BITFIELDS and bottom-up RGB565 rows.
-    width,height=image.size; pixels=bytearray(width*height*2); rgb=image.convert('RGB').tobytes()
+def _dither_channel(samples, size, max_code):
+    width, height = size
+    # Match the 8-bit channel values decoded from RGB565 for the preview.
+    levels = [code * 255 // max_code for code in range(max_code + 1)]
+    nearest = [min(range(max_code + 1), key=lambda code: abs(levels[code] - sample))
+               for sample in range(256)]
+    codes = bytearray(len(samples))
+    errors = [0.0] * (width + 2)
     for y in range(height):
-        dst=(height-1-y)*width*2; src=y*width*3
-        for x in range(width):
-            r,g,b=rgb[src+x*3:src+x*3+3]
-            struct.pack_into('<H',pixels,dst+x*2,((r>>3)<<11)|((g>>2)<<5)|(b>>3))
+        next_errors = [0.0] * (width + 2)
+        if y % 2:
+            step = -1
+            columns = range(width - 1, -1, -1)
+        else:
+            step = 1
+            columns = range(width)
+        row = y * width
+        horizontal_error = 0.0
+        for x in columns:
+            index = x + 1
+            position = row + x
+            value = samples[position] + (errors[index] + horizontal_error)
+            sample = round(value)
+            if sample < 0:
+                code = 0
+            elif sample > 255:
+                code = max_code
+            else:
+                code = nearest[sample]
+            codes[position] = code
+            # Floyd–Steinberg diffusion, mirrored on alternate rows.
+            error = (value - levels[code]) / 16
+            horizontal_error = error * 7
+            next_errors[index - step] += error * 3
+            next_errors[index] += error * 5
+            next_errors[index + step] += error
+        errors = next_errors
+    return codes
+
+
+def rgb565(image):
+    if image.size != (1920, 1080):
+        raise ValueError('启动图像尺寸必须为 1920×1080')
+    width, height = image.size
+    rgb = image.convert('RGB').tobytes()
+    red = _dither_channel(rgb[0::3], image.size, 31)
+    green = _dither_channel(rgb[1::3], image.size, 63)
+    blue = _dither_channel(rgb[2::3], image.size, 31)
+
+    # Match the stock 56-byte DIB, BI_BITFIELDS and bottom-up RGB565 rows.
+    pixels = bytearray(width * height * 2)
+    pack_row = struct.Struct(f'<{width}H').pack_into
+    for y in range(height):
+        dst = (height - 1 - y) * width * 2
+        src = y * width
+        end = src + width
+        channels = zip(red[src:end], green[src:end], blue[src:end])
+        row = [(r << 11) | (g << 5) | b for r, g, b in channels]
+        pack_row(pixels, dst, *row)
     header=bytearray(70)
     struct.pack_into('<2sIHHI',header,0,b'BM',70+len(pixels),0,0,70)
     struct.pack_into('<IiiHHIIiiII',header,14,56,width,height,1,16,3,len(pixels),0,0,0,0)
@@ -139,7 +189,8 @@ def rgb565(image):
 
 
 def replace_boot(raw, data):
-    entries=unpack(raw); bmp=rgb565(decode(data))
-    candidate=pack([(name,gzip.compress(bmp,mtime=0) if name=='bootup' else content)
-                    for name,content in entries])
-    return candidate
+    entries = unpack(raw)
+    bmp = rgb565(decode(data))
+    compressed = gzip.compress(bmp, compresslevel=6, mtime=0)
+    return pack([(name, compressed if name == 'bootup' else content)
+                 for name, content in entries])
